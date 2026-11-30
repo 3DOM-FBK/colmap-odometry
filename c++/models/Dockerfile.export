@@ -31,3 +31,13 @@ RUN git clone https://github.com/cvg/LightGlue.git /opt/LightGlue \
        https://github.com/Shiaoming/ALIKED/raw/${ALIKED_COMMIT}/models/aliked-n16.pth \
     && echo "5be8704840ed662d9d8c561bf7279c222092674e7eb05fd0feab94899e9d82f2  /opt/aliked-n16.pth" \
        | sha256sum -c -
+
+# SuperPoint, open-source version (MIT license): the re-implementation and
+# retraining by Remi Pautrat and Paul-Edouard Sarlin (superpoint_pytorch.py and
+# weights/superpoint_v6_from_tf.pth). Not MagicLeap's original weights, which
+# are for non-commercial use only.
+ARG SUPERPOINT_COMMIT=1411bbd68c50163555d39c1b26e9e046ebd48f27
+RUN git clone https://github.com/rpautrat/SuperPoint.git /opt/superpoint \
+    && git -C /opt/superpoint checkout ${SUPERPOINT_COMMIT} \
+    && echo "cd5d19a5061848e248c17728878ea166b66512076d43c77dbcf27f4a88a56084  /opt/superpoint/weights/superpoint_v6_from_tf.pth" \
+       | sha256sum -c -

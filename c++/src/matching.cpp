@@ -19,19 +19,25 @@
 // Usage:
 //   ./matching <dataset_dir> <camera_calibration.yaml> [camera_rig.yaml] [delay_ms]
 //                  [--no-gui] [--scale S] [--sequential | --single-core]
-//                  [--pnp opencv|poselib] [--detector orb|sift|aliked|xfeat] [--features N]
-//                  [--models DIR] [--feature-device cuda|cpu] [--report]
+//                  [--pnp opencv|poselib] [--detector orb|sift|aliked|xfeat|superpoint] [--features N]
+//                  [--models DIR] [--feature-device cuda|cpu] [--geometric-check] [--report]
 //
 //   --detector    local features (descriptors matched with a ratio test):
 //                   orb    (default) OpenCV ORB, binary descriptors, Hamming distance
 //                   sift   OpenCV SIFT, float descriptors, L2 distance; slower
 //                   aliked ALIKED (aliked-n16), learned, ONNX Runtime; L2 distance
 //                   xfeat  XFeat, learned, ONNX Runtime; L2 distance
-//                 aliked and xfeat need a build with ONNX Runtime and the ONNX
-//                 models (models/export_models.sh)
+//                   superpoint  SuperPoint, open-source (MIT) version by Pautrat
+//                          and Sarlin, learned, ONNX Runtime; L2 distance
+//                 aliked, xfeat and superpoint need a build with ONNX Runtime
+//                 and the ONNX models (models/export_models.sh)
 //   --features N  number of features per image (default 2000)
 //   --models DIR  folder with the ONNX models (default: models/ of this source tree)
-//   --feature-device  aliked / xfeat on cuda (default; CPU if no GPU) or cpu
+//   --feature-device  learned features on cuda (default; CPU if no GPU) or cpu
+//   --geometric-check  also verify the stereo (cam0-cam1) and mono (n-2 - n-1)
+//                 matches with a RANSAC essential matrix (OpenCV, with the camera
+//                 model) before triangulation. Off by default: triangulation
+//                 already rejects matches that do not fit the calibrated geometry
 //   --report     print a timing table per processing stage at the end
 //   --pnp         resection solver: opencv (solvePnPRansac, default) or
 //                 poselib (P3P in LO-RANSAC + non-linear refinement)
@@ -81,7 +87,7 @@
 namespace fs = std::filesystem;
 
 enum class PnPSolver { OpenCV, PoseLib };
-enum class FeatureType { ORB, SIFT, ALIKED, XFEAT };
+enum class FeatureType { ORB, SIFT, ALIKED, XFEAT, SUPERPOINT };
 
 #ifdef COLMAP_ODOMETRY_WITH_ONNX
 #include "deep_features.h"
@@ -311,20 +317,21 @@ std::vector<std::string> listImages(const fs::path& folder) {
     return names;
 }
 
-// "orb" | "sift" | "aliked" | "xfeat" -> FeatureType; throws on anything else,
-// and for aliked / xfeat in a build without ONNX Runtime.
+// "orb" | "sift" | "aliked" | "xfeat" | "superpoint" -> FeatureType; throws on
+// anything else, and for the learned features in a build without ONNX Runtime.
 FeatureType parseFeatureType(const std::string& name) {
     if (name == "orb") return FeatureType::ORB;
     if (name == "sift") return FeatureType::SIFT;
-    if (name == "aliked" || name == "xfeat") {
+    if (name == "aliked" || name == "xfeat" || name == "superpoint") {
 #ifdef COLMAP_ODOMETRY_WITH_ONNX
-        return name == "aliked" ? FeatureType::ALIKED : FeatureType::XFEAT;
+        if (name == "aliked") return FeatureType::ALIKED;
+        return name == "xfeat" ? FeatureType::XFEAT : FeatureType::SUPERPOINT;
 #else
         throw std::runtime_error("--detector " + name +
                                  " needs a build with ONNX Runtime (see CMakeLists.txt)");
 #endif
     }
-    throw std::runtime_error("Unknown detector '" + name + "' (orb, sift, aliked or xfeat)");
+    throw std::runtime_error("Unknown detector '" + name + "' (orb, sift, aliked, xfeat or superpoint)");
 }
 
 const char* featureName(FeatureType type) {
@@ -332,6 +339,7 @@ const char* featureName(FeatureType type) {
         case FeatureType::SIFT: return "SIFT";
         case FeatureType::ALIKED: return "ALIKED";
         case FeatureType::XFEAT: return "XFeat";
+        case FeatureType::SUPERPOINT: return "SuperPoint";
         default: return "ORB";
     }
 }
@@ -342,13 +350,17 @@ const char* featureName(FeatureType type) {
 //           settings, best `num_features` keypoints by response.
 //   ALIKED: float descriptors (128, L2-normalized), ONNX models in `models_dir`.
 //   XFeat:  float descriptors (64, L2-normalized), ONNX model in `models_dir`.
-// `device` (cuda | cpu) is used by ALIKED and XFeat only.
+//   SuperPoint (open-source weights): float descriptors (256, L2-normalized),
+//           ONNX model in `models_dir`.
+// `device` (cuda | cpu) is used by the learned features only.
 cv::Ptr<cv::Feature2D> createDetector(FeatureType type, int num_features,
                                       const std::string& models_dir = kDefaultModelsDir,
                                       const std::string& device = "cuda") {
 #ifdef COLMAP_ODOMETRY_WITH_ONNX
     if (type == FeatureType::ALIKED) return cv::makePtr<AlikedFeature2D>(models_dir, num_features, device);
     if (type == FeatureType::XFEAT) return cv::makePtr<XFeatFeature2D>(models_dir, num_features, device);
+    if (type == FeatureType::SUPERPOINT)
+        return cv::makePtr<SuperPointFeature2D>(models_dir, num_features, device);
 #else
     (void)models_dir;
     (void)device;
@@ -506,13 +518,51 @@ std::vector<cv::Point3d> triangulateMatches(const cv::Matx33d& Ka, const std::ve
     return points;
 }
 
+// Geometric verification of matches between two calibrated views (query = a,
+// train = b): OpenCV essential matrix (5-point RANSAC, threshold
+// kMaxReprojErrorPx) with each camera's model, i.e. the findEssentialMat
+// overload that takes both camera matrices and distortion coefficients and
+// undistorts the raw keypoints itself. Returns the inlier matches; none if
+// there are fewer than 5 matches or no essential matrix is found. Used before
+// triangulation, which then also checks each point against the known poses.
+std::vector<cv::DMatch> verifyEssential(const std::vector<cv::KeyPoint>& kp_a,
+                                        const cv::Matx33d& K_a, const std::vector<double>& dist_a,
+                                        const std::vector<cv::KeyPoint>& kp_b,
+                                        const cv::Matx33d& K_b, const std::vector<double>& dist_b,
+                                        const std::vector<cv::DMatch>& matches, Timings& timings) {
+    ScopedTimer t(timings, "geometric verification (essential)");
+    std::vector<cv::DMatch> inliers;
+    if (matches.size() < 5) return inliers;
+    std::vector<cv::Point2d> uv_a, uv_b;
+    uv_a.reserve(matches.size());
+    uv_b.reserve(matches.size());
+    for (const auto& m : matches) {
+        uv_a.push_back(kp_a[m.queryIdx].pt);
+        uv_b.push_back(kp_b[m.trainIdx].pt);
+    }
+    // PINHOLE: no distortion coefficients (an empty array).
+    const cv::Mat d_a = dist_a.empty() ? cv::Mat() : cv::Mat(dist_a);
+    const cv::Mat d_b = dist_b.empty() ? cv::Mat() : cv::Mat(dist_b);
+    std::vector<uchar> mask;
+    const cv::Mat E = cv::findEssentialMat(uv_a, uv_b, cv::Mat(K_a), d_a, cv::Mat(K_b), d_b,
+                                           cv::RANSAC, 0.999, kMaxReprojErrorPx, mask);
+    if (E.rows < 3 || mask.size() != matches.size()) return inliers;
+    for (size_t i = 0; i < matches.size(); ++i) if (mask[i]) inliers.push_back(matches[i]);
+    return inliers;
+}
+
 // Stereo: cam0 and cam1 of one epoch -> points in the cam0 frame.
-TriangulatedPoints triangulateStereo(const Frame& f, const Calibration& c, Timings& timings) {
+// With `geometric_check`, the matches are verified with verifyEssential first.
+TriangulatedPoints triangulateStereo(const Frame& f, const Calibration& c, Timings& timings,
+                                     bool geometric_check = false) {
     TriangulatedPoints out;
     std::vector<cv::DMatch> matches;
     {
         ScopedTimer t(timings, "stereo matching");
         matches = matchDescriptors(f.desc0, f.desc1);
+    }
+    if (geometric_check) {
+        matches = verifyEssential(f.kp0, c.K0, c.dist0, f.kp1, c.K1, c.dist1, matches, timings);
     }
     ScopedTimer t(timings, "triangulation + filtering");
     out.points = triangulateMatches(c.K0, c.dist0, cv::Matx34d::eye(), c.K1, c.dist1, c.Rt1,
@@ -526,13 +576,14 @@ TriangulatedPoints triangulateStereo(const Frame& f, const Calibration& c, Timin
 TriangulatedPoints triangulateTwoViews(const Frame& a, const cv::Matx44d& T_a_world,
                                        const Frame& b, const cv::Matx44d& T_b_world,
                                        const cv::Matx33d& K, const std::vector<double>& dist,
-                                       Timings& timings) {
+                                       Timings& timings, bool geometric_check = false) {
     TriangulatedPoints out;
     std::vector<cv::DMatch> matches;
     {
         ScopedTimer t(timings, "two-view matching (mono)");
         matches = matchDescriptors(a.desc0, b.desc0);
     }
+    if (geometric_check) matches = verifyEssential(a.kp0, K, dist, b.kp0, K, dist, matches, timings);
     ScopedTimer t(timings, "triangulation + filtering");
     const cv::Matx34d Rt_a = T_a_world.get_minor<3, 4>(0, 0);
     const cv::Matx34d Rt_b = T_b_world.get_minor<3, 4>(0, 0);
@@ -678,8 +729,9 @@ bool estimateEssential(const Frame& a, const Frame& b, const cv::Matx33d& K,
 // Stereo: triangulate cam0 + cam1 at k-1, resection of cam0 at k.
 class StereoOdometry {
 public:
-    StereoOdometry(const Calibration& calib, PnPSolver solver, Timings& timings)
-        : calib_(calib), solver_(solver), timings_(timings) {}
+    StereoOdometry(const Calibration& calib, PnPSolver solver, Timings& timings,
+                   bool geometric_check = false)
+        : calib_(calib), solver_(solver), timings_(timings), geometric_check_(geometric_check) {}
 
     StepResult process(const Frame& f) {
         StepResult r;
@@ -696,7 +748,7 @@ public:
         }
 
         // Triangulate this epoch for the next one.
-        prev_points_ = triangulateStereo(f, calib_, timings_);
+        prev_points_ = triangulateStereo(f, calib_, timings_, geometric_check_);
 
         r.T_world_cam = T_world_cam_;
         r.num_points = prev_points_->points.size();
@@ -711,6 +763,7 @@ private:
     const Calibration& calib_;
     PnPSolver solver_;
     Timings& timings_;
+    bool geometric_check_ = false;
     cv::Matx44d T_world_cam_ = cv::Matx44d::eye();  // world = cam0 at the first epoch
     std::optional<TriangulatedPoints> prev_points_;
 };
@@ -720,8 +773,9 @@ class MonoOdometry {
 public:
     // `dist`: OPENCV distortion of cam0 (empty = PINHOLE).
     MonoOdometry(const cv::Matx33d& K, PnPSolver solver, Timings& timings,
-                 std::vector<double> dist = {})
-        : K_(K), dist_(std::move(dist)), solver_(solver), timings_(timings) {}
+                 std::vector<double> dist = {}, bool geometric_check = false)
+        : K_(K), dist_(std::move(dist)), solver_(solver), timings_(timings),
+          geometric_check_(geometric_check) {}
 
     StepResult process(const Frame& f) {
         StepResult r;
@@ -777,7 +831,7 @@ private:
     bool resection(const Frame& f, cv::Matx44d& T_cam_world, StepResult& r) {
         const TriangulatedPoints points = triangulateTwoViews(
             prev2_->frame, prev2_->T_cam_world, prev1_->frame, prev1_->T_cam_world, K_, dist_,
-            timings_);
+            timings_, geometric_check_);
         r.num_points = points.points.size();
 
         cv::Matx44d T;
@@ -814,6 +868,7 @@ private:
     std::vector<double> dist_;
     PnPSolver solver_;
     Timings& timings_;
+    bool geometric_check_ = false;
     std::optional<View> prev1_, prev2_;  // epochs n-1 and n-2
     double step_length_ = 1.0;           // sets the (arbitrary) scale of the trajectory
 };
@@ -861,6 +916,7 @@ int main(int argc, char** argv) {
     std::string models_dir = kDefaultModelsDir;
     std::string feature_device = "cuda";
     bool report = false;
+    bool geometric_check = false;
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -874,14 +930,15 @@ int main(int argc, char** argv) {
         else if (arg == "--detector" && i + 1 < argc) detector = argv[++i];
         else if (arg == "--models" && i + 1 < argc) models_dir = argv[++i];
         else if (arg == "--feature-device" && i + 1 < argc) feature_device = argv[++i];
+        else if (arg == "--geometric-check") geometric_check = true;
         else args.push_back(arg);
     }
     const std::string usage =
         std::string("Usage: ") + argv[0] +
         " <dataset_dir> <camera_calibration.yaml> [camera_rig.yaml] [delay_ms]"
         " [--no-gui] [--scale S] [--sequential | --single-core]"
-        " [--pnp opencv|poselib] [--detector orb|sift|aliked|xfeat] [--features N]"
-        " [--models DIR] [--feature-device cuda|cpu] [--report]\n";
+        " [--pnp opencv|poselib] [--detector orb|sift|aliked|xfeat|superpoint] [--features N]"
+        " [--models DIR] [--feature-device cuda|cpu] [--geometric-check] [--report]\n";
     if (args.size() < 2 || scale <= 0.0 || num_features <= 0 ||
         (pnp != "opencv" && pnp != "poselib")) {
         std::cerr << usage;
@@ -950,10 +1007,11 @@ int main(int argc, char** argv) {
     timings.declare({"frame total", "load + features (all cameras)", "image load + resize (per img)",
                      "feature extraction (per img)", "temporal matching", "PnP RANSAC (opencv)",
                      "PnP RANSAC (poselib)", "essential matrix (mono init)", "stereo matching",
-                     "two-view matching (mono)", "triangulation + filtering", "visualization"});
+                     "two-view matching (mono)", "geometric verification (essential)",
+                     "triangulation + filtering", "visualization"});
 
-    StereoOdometry stereo_vo(calib, solver, timings);
-    MonoOdometry mono_vo(calib.K0, solver, timings, calib.dist0);
+    StereoOdometry stereo_vo(calib, solver, timings, geometric_check);
+    MonoOdometry mono_vo(calib.K0, solver, timings, calib.dist0, geometric_check);
 
     std::vector<cv::Point2d> trajectory{{0.0, 0.0}};
     bool paused = false;

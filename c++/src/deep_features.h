@@ -1,4 +1,5 @@
-// Learned local features with ONNX Runtime (C++ API): ALIKED and XFeat.
+// Learned local features with ONNX Runtime (C++ API): ALIKED, XFeat and
+// SuperPoint (open-source version).
 //
 // Both are cv::Feature2D, like ORB and SIFT, so the odometry uses them the same
 // way (detectAndCompute on a grayscale image). Descriptors are float (CV_32F),
@@ -14,6 +15,10 @@
 //          LightGlue (lightglue/aliked.py), top-k mode: pad to multiples of 32,
 //          DKD (NMS radius 2, border 2, top-k, sub-pixel soft-argmax over 5x5,
 //          bilinear score), SDDH descriptors (second model).
+//   SuperPoint (models/superpoint_open.onnx): superpoint_pytorch.py of
+//          rpautrat/SuperPoint (MIT; not MagicLeap's non-commercial weights):
+//          NMS radius 4, borders 4 px, threshold 0.005, top-k, bilinear
+//          descriptor sampling.
 //
 // The model runs on the GPU (CUDA execution provider) when available, on the
 // CPU otherwise. Compiled only with COLMAP_ODOMETRY_WITH_ONNX (CMakeLists.txt).
@@ -197,6 +202,114 @@ inline std::array<double, 4> cubicWeights(double t) {
     return {far(t + 1), near(t), near(1 - t), far(2 - t)};
 }
 
+// simple_nms / batched_nms of SuperPoint and ALIKED (identical): keeps the
+// local maxima in (2r+1)^2 windows, with two rounds that recover maxima
+// suppressed only by a stronger neighbour's window. Returns the scores at the
+// kept maxima, 0 elsewhere.
+inline cv::Mat simpleNms(const cv::Mat& scores, int radius) {
+    const cv::Mat kernel = cv::Mat::ones(2 * radius + 1, 2 * radius + 1, CV_8U);
+    auto isLocalMax = [&](const cv::Mat& s) {
+        cv::Mat m;
+        cv::dilate(s, m, kernel);  // max_pool2d (padding = -inf)
+        return cv::Mat(s == m);    // CV_8U 0 / 255
+    };
+    cv::Mat max_mask = isLocalMax(scores);
+    for (int it = 0; it < 2; ++it) {
+        cv::Mat supp;
+        cv::dilate(max_mask, supp, kernel);  // > 0 where suppressed
+        cv::Mat supp_scores = scores.clone();
+        supp_scores.setTo(0, supp);
+        cv::Mat not_supp, new_max_kept;
+        cv::bitwise_not(supp, not_supp);
+        cv::bitwise_and(isLocalMax(supp_scores), not_supp, new_max_kept);
+        cv::bitwise_or(max_mask, new_max_kept, max_mask);
+    }
+    cv::Mat nms = cv::Mat::zeros(scores.size(), CV_32F);
+    scores.copyTo(nms, max_mask);
+    return nms;
+}
+
+// ------------------------------------------------------------- SuperPoint --
+class SuperPointFeature2D : public cv::Feature2D {
+public:
+    SuperPointFeature2D(const std::string& models_dir, int top_k, const std::string& device)
+        : model_(sharedModel((fs::path(models_dir) / "superpoint_open.onnx").string(), device, true)),
+          top_k_(top_k) {}
+
+    const std::string& device() const { return model_->device(); }
+    int descriptorSize() const override { return 256; }
+    int descriptorType() const override { return CV_32F; }
+    int defaultNorm() const override { return cv::NORM_L2; }
+    cv::String getDefaultName() const override { return "SuperPoint"; }
+
+    void detectAndCompute(cv::InputArray image_in, cv::InputArray /*mask*/,
+                          std::vector<cv::KeyPoint>& keypoints, cv::OutputArray descriptors,
+                          bool /*use_provided_keypoints*/ = false) override {
+        cv::Mat gray = image_in.getMat();
+        if (gray.channels() == 3) cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
+        cv::Mat image;
+        gray.convertTo(image, CV_32F, 1.0 / 255.0);
+        const int H = image.rows, W = image.cols;
+
+        std::vector<float> input(image.begin<float>(), image.end<float>());
+        std::vector<Ort::Value> inputs;
+        inputs.push_back(OrtModel::tensor(input, {1, 1, H, W}));
+        std::vector<Ort::Value> out = model_->run({"image"}, inputs, {"scores", "descriptors"});
+        const auto score_shape = out[0].GetTensorTypeAndShapeInfo().GetShape();  // 1 1 8h 8w
+        const auto desc_shape = out[1].GetTensorTypeAndShapeInfo().GetShape();   // 1 256 h w
+        const int Hs = static_cast<int>(score_shape[2]), Ws = static_cast<int>(score_shape[3]);
+        const int h = static_cast<int>(desc_shape[2]), w = static_cast<int>(desc_shape[3]);
+        const cv::Mat scores(Hs, Ws, CV_32F, const_cast<float*>(out[0].GetTensorData<float>()));
+        const float* dense = out[1].GetTensorData<float>();
+
+        // NMS (radius 4), borders of 4 px out (score -1), threshold, top-k.
+        cv::Mat nms = simpleNms(scores, kNmsRadius);
+        nms.rowRange(0, kBorder).setTo(-1);
+        nms.rowRange(Hs - kBorder, Hs).setTo(-1);
+        nms.colRange(0, kBorder).setTo(-1);
+        nms.colRange(Ws - kBorder, Ws).setTo(-1);
+        struct Candidate { float score; int x, y; };
+        std::vector<Candidate> candidates;
+        for (int y = 0; y < Hs; ++y) {
+            const float* row = nms.ptr<float>(y);
+            for (int x = 0; x < Ws; ++x) if (row[x] > kDetectionThreshold) candidates.push_back({row[x], x, y});
+        }
+        const size_t n = std::min(candidates.size(), static_cast<size_t>(top_k_));
+        std::partial_sort(candidates.begin(), candidates.begin() + n, candidates.end(),
+                          [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+
+        // sample_descriptors: bilinear (align_corners=False) at
+        // (k + 0.5) / (8 w) in [0, 1] -> descriptor-map pixel (k + 0.5) / 8 - 0.5.
+        cv::Mat desc(static_cast<int>(n), kDim, CV_32F);
+        keypoints.clear();
+        keypoints.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const Candidate& c = candidates[i];
+            const double fx = (c.x + 0.5) / kStride - 0.5, fy = (c.y + 0.5) / kStride - 0.5;
+            float* d = desc.ptr<float>(static_cast<int>(i));
+            double norm = 0.0;
+            for (int ch = 0; ch < kDim; ++ch) {
+                d[ch] = sampleBilinear(dense + static_cast<size_t>(ch) * h * w, w, h, fx, fy);
+                norm += static_cast<double>(d[ch]) * d[ch];
+            }
+            const float scale = static_cast<float>(1.0 / std::max(std::sqrt(norm), 1e-12));
+            for (int ch = 0; ch < kDim; ++ch) d[ch] *= scale;
+            keypoints.emplace_back(cv::Point2f(static_cast<float>(c.x), static_cast<float>(c.y)), 8.f,
+                                   -1.f, c.score);
+        }
+        desc.copyTo(descriptors);
+    }
+
+private:
+    static constexpr int kDim = 256;
+    static constexpr int kStride = 8;
+    static constexpr int kNmsRadius = 4;
+    static constexpr int kBorder = 4;
+    static constexpr float kDetectionThreshold = 0.005f;
+    std::shared_ptr<OrtModel> model_;
+    int top_k_;
+};
+
 // ------------------------------------------------------------------ XFeat --
 class XFeatFeature2D : public cv::Feature2D {
 public:
@@ -354,25 +467,7 @@ public:
         const cv::Mat scores = cv::Mat(Hp, Wp, CV_32F, const_cast<float*>(sm))(roi).clone();
 
         // DKD (top-k mode). simple_nms with radius 2 (5x5).
-        const cv::Mat kernel = cv::Mat::ones(2 * kRadius + 1, 2 * kRadius + 1, CV_8U);
-        auto isLocalMax = [&](const cv::Mat& s) {
-            cv::Mat m;
-            cv::dilate(s, m, kernel);
-            return s == m;  // CV_8U 0 / 255
-        };
-        cv::Mat max_mask = isLocalMax(scores);
-        for (int it = 0; it < 2; ++it) {
-            cv::Mat supp;
-            cv::dilate(max_mask, supp, kernel);  // > 0 where suppressed
-            cv::Mat supp_scores = scores.clone();
-            supp_scores.setTo(0, supp);
-            cv::Mat not_supp, new_max_kept;
-            cv::bitwise_not(supp, not_supp);
-            cv::bitwise_and(isLocalMax(supp_scores), not_supp, new_max_kept);
-            cv::bitwise_or(max_mask, new_max_kept, max_mask);
-        }
-        cv::Mat nms = cv::Mat::zeros(H, W, CV_32F);
-        scores.copyTo(nms, max_mask);
+        cv::Mat nms = simpleNms(scores, kRadius);
         // Remove the borders (radius).
         nms.rowRange(0, kRadius).setTo(0);
         nms.rowRange(H - kRadius, H).setTo(0);
